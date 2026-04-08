@@ -5,7 +5,6 @@ import torch
 
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np
-from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
 class DraftTokensHandler:
@@ -19,11 +18,14 @@ class DraftTokensHandler:
         self.num_draft_tokens: int = 0
 
     def set_draft_tokens(
-        self, input_batch: InputBatch, draft_tokens: torch.Tensor
+        self,
+        req_ids: list[str],
+        has_structured_output_reqs: bool,
+        draft_tokens: torch.Tensor,
     ) -> None:
-        self.req_ids = input_batch.req_ids
+        self.req_ids = req_ids
         self.num_draft_tokens = draft_tokens.shape[1]
-        if not input_batch.has_structured_output_reqs:
+        if not has_structured_output_reqs:
             # No draft token validation needs to be performed by
             # the scheduler for this batch.
             self.draft_tokens_np = None
@@ -44,4 +46,8 @@ class DraftTokensHandler:
         else:
             # This case only happens when async scheduling is disabled.
             draft_token_ids = [[-1] * self.num_draft_tokens for _ in self.req_ids]
-        return DraftTokenIds(self.req_ids, draft_token_ids)
+        draft_tokens = DraftTokenIds(self.req_ids, draft_token_ids)
+        self.req_ids = []
+        self.draft_tokens_np = None
+        self.num_draft_tokens = 0
+        return draft_tokens

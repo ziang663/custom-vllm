@@ -144,6 +144,12 @@ class SpeculativeConfig:
     requires the speculative model be trained to support parallel drafting.
     Only compatible with EAGLE and draft model methods."""
 
+    async_draft_overlap: bool = False
+    """Launch draft proposal generation on a separate CUDA stream and defer
+    synchronization until the draft tokens are consumed. This currently targets
+    EAGLE-based speculation and is primarily useful for overlapping draft
+    generation with host-side scheduling and output handling."""
+
     # required configuration params passed from engine
     target_model_config: SkipValidation[ModelConfig] = None  # type: ignore
     """The configuration of the target model."""

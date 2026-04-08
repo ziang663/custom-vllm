@@ -213,6 +213,7 @@ class Scheduler(SchedulerInterface):
         speculative_config = vllm_config.speculative_config
         self.use_eagle = False
         self.num_spec_tokens = self.num_lookahead_tokens = 0
+        self.enable_async_draft_overlap = False
         if speculative_config:
             self.num_spec_tokens = speculative_config.num_speculative_tokens
             if speculative_config.use_eagle():
@@ -220,6 +221,11 @@ class Scheduler(SchedulerInterface):
                 self.num_lookahead_tokens = self.num_spec_tokens
             if speculative_config.uses_draft_model():
                 self.num_lookahead_tokens = self.num_spec_tokens
+            self.enable_async_draft_overlap = (
+                speculative_config.async_draft_overlap
+                and speculative_config.method == "eagle3"
+                and not self.scheduler_config.async_scheduling
+            )
 
         # Create the KV cache manager.
         self.kv_cache_manager = KVCacheManager(
@@ -415,6 +421,14 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
             )
+
+            if self.enable_async_draft_overlap and request.spec_token_ids:
+                overlap_width = (
+                    1
+                    if request.spec_decode_overlap_mode == "pre_verify"
+                    else self.num_spec_tokens
+                )
+                num_new_tokens = min(num_new_tokens, overlap_width)
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -968,6 +982,7 @@ class Scheduler(SchedulerInterface):
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
+        request.spec_decode_overlap_mode = "pre_verify"
         request.num_preemptions += 1
         if self.log_stats:
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
@@ -1366,6 +1381,11 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
             )
+            self._update_spec_decode_overlap_mode(
+                request,
+                scheduled_spec_token_ids,
+                generated_token_ids,
+            )
             if scheduled_spec_token_ids and generated_token_ids:
                 num_draft_tokens = len(scheduled_spec_token_ids)
                 num_accepted = len(generated_token_ids) - 1
@@ -1682,11 +1702,56 @@ class Scheduler(SchedulerInterface):
                     request.spec_token_ids = []
                 continue
 
+            if (
+                self.enable_async_draft_overlap
+                and request.spec_decode_overlap_mode != "post_verify"
+            ):
+                if request.spec_token_ids:
+                    request.spec_token_ids = []
+                continue
+
             # Add newly generated spec token ids to the request.
             if self.structured_output_manager.should_advance(request):
                 metadata = request.structured_output_request
                 spec_token_ids = metadata.grammar.validate_tokens(spec_token_ids)  # type: ignore[union-attr]
             request.spec_token_ids = spec_token_ids
+
+    def _update_spec_decode_overlap_mode(
+        self,
+        request: Request,
+        scheduled_spec_token_ids: list[int] | None,
+        generated_token_ids: list[int],
+    ) -> None:
+        if not self.enable_async_draft_overlap:
+            return
+
+        if not scheduled_spec_token_ids:
+            request.spec_decode_overlap_mode = "pre_verify"
+            return
+
+        if not generated_token_ids:
+            return
+
+        num_draft_tokens = len(scheduled_spec_token_ids)
+        num_accepted = len(generated_token_ids) - 1
+        if num_draft_tokens == 1 and num_accepted == 1:
+            request.spec_decode_overlap_mode = "post_verify"
+            return
+
+        if num_draft_tokens == self.num_spec_tokens and num_accepted == num_draft_tokens:
+            request.spec_decode_overlap_mode = "post_verify"
+            return
+
+        request.spec_decode_overlap_mode = "pre_verify"
+
+    def should_consume_async_draft_tokens(self) -> bool:
+        if not self.enable_async_draft_overlap:
+            return True
+
+        for request in self.running:
+            if request.spec_decode_overlap_mode == "post_verify":
+                return True
+        return False
 
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput

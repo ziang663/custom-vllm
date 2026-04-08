@@ -238,8 +238,10 @@ class Executor(ABC):
     def execute_dummy_batch(self) -> None:
         self.collective_rpc("execute_dummy_batch")
 
-    def take_draft_token_ids(self) -> DraftTokenIds | None:
-        output: list[DraftTokenIds] = self.collective_rpc("take_draft_token_ids")
+    def take_draft_token_ids(self, wait: bool = True) -> DraftTokenIds | None:
+        output: list[DraftTokenIds] = self.collective_rpc(
+            "take_draft_token_ids", kwargs={"wait": wait}
+        )
         return output[0]
 
     @property

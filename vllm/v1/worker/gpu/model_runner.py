@@ -163,6 +163,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.speculator = None
         self.num_speculative_steps = 0
         self.use_aux_hidden_state_outputs = False
+        self.enable_async_draft_overlap = False
+        self.draft_overlap_stream: torch.cuda.Stream | None = None
+        self.draft_overlap_event: torch.cuda.Event | None = None
+        self.pending_draft_overlap = False
+        self.pending_draft_overlap_req_ids: list[str] = []
+        self.pending_draft_overlap_has_structured_output_reqs = False
+        self.pending_draft_overlap_idx_mapping: torch.Tensor | None = None
         if self.speculative_config is not None:
             self.num_speculative_steps = self.speculative_config.num_speculative_tokens
 
@@ -174,6 +181,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.use_aux_hidden_state_outputs = True
                 if self.use_pp:
                     raise ValueError("EAGLE3 with pipeline parallel is not supported.")
+                self.enable_async_draft_overlap = (
+                    self.speculative_config.async_draft_overlap
+                    and not self.scheduler_config.async_scheduling
+                )
+
+        if self.enable_async_draft_overlap:
+            self.draft_overlap_stream = torch.cuda.Stream(self.device)
+            self.draft_overlap_event = torch.cuda.Event()
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
@@ -258,6 +273,111 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # on the last PP rank.
             tasks.extend(PoolingRunner.get_supported_tasks(self.model))
         return tuple(tasks)
+
+    def _wait_for_pending_draft_overlap(self) -> None:
+        if self.pending_draft_overlap and self.draft_overlap_event is not None:
+            self.draft_overlap_event.synchronize()
+            self.pending_draft_overlap = False
+
+    def _record_stream_tensors(
+        self, value: Any, stream: torch.cuda.Stream | None
+    ) -> None:
+        if stream is None or value is None:
+            return
+        if isinstance(value, torch.Tensor):
+            value.record_stream(stream)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                self._record_stream_tensors(item, stream)
+            return
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                self._record_stream_tensors(item, stream)
+
+    def _finalize_pending_draft_overlap(self, wait: bool) -> bool:
+        if not self.pending_draft_overlap or self.draft_overlap_event is None:
+            return False
+        if wait:
+            self.draft_overlap_event.synchronize()
+        elif not self.draft_overlap_event.query():
+            return False
+
+        self.pending_draft_overlap = False
+        req_ids = self.pending_draft_overlap_req_ids
+        idx_mapping = self.pending_draft_overlap_idx_mapping
+        if (
+            req_ids
+            and idx_mapping is not None
+            and self.speculator is not None
+        ):
+            draft_tokens = self.speculator.draft_tokens[: len(req_ids)].clone()
+            self.req_states.draft_tokens[idx_mapping] = draft_tokens
+            self.draft_tokens_handler.set_draft_tokens(
+                req_ids,
+                self.pending_draft_overlap_has_structured_output_reqs,
+                draft_tokens,
+            )
+
+        self.pending_draft_overlap_req_ids = []
+        self.pending_draft_overlap_has_structured_output_reqs = False
+        self.pending_draft_overlap_idx_mapping = None
+        return True
+
+    def _launch_async_draft_overlap(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings_by_layer: dict[str, torch.Tensor] | None,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        num_tokens_across_dp: torch.Tensor | None,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+    ) -> None:
+        assert self.enable_async_draft_overlap
+        assert self.speculator is not None
+        assert self.sampler is not None
+        assert self.draft_overlap_stream is not None
+        assert self.draft_overlap_event is not None
+        assert attn_metadata is not None
+        assert slot_mappings_by_layer is not None
+
+        current_stream = torch.cuda.current_stream(self.device)
+        self.draft_overlap_stream.wait_stream(current_stream)
+        self._record_stream_tensors(input_batch.idx_mapping, self.draft_overlap_stream)
+        self._record_stream_tensors(attn_metadata, self.draft_overlap_stream)
+        self._record_stream_tensors(slot_mappings_by_layer, self.draft_overlap_stream)
+        self._record_stream_tensors(hidden_states, self.draft_overlap_stream)
+        self._record_stream_tensors(aux_hidden_states, self.draft_overlap_stream)
+        self._record_stream_tensors(num_sampled, self.draft_overlap_stream)
+        self._record_stream_tensors(num_rejected, self.draft_overlap_stream)
+        self._record_stream_tensors(num_tokens_across_dp, self.draft_overlap_stream)
+        self._record_stream_tensors(mm_inputs, self.draft_overlap_stream)
+        with torch.cuda.stream(self.draft_overlap_stream):
+            self.speculator.propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings_by_layer,
+                hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                self.req_states.last_sampled_tokens,
+                self.req_states.next_prefill_tokens,
+                self.sampler.sampling_states.temperature.gpu,
+                self.sampler.sampling_states.seeds.gpu,
+                num_tokens_across_dp=num_tokens_across_dp,
+                mm_inputs=mm_inputs,
+            )
+            self.draft_overlap_event.record()
+        self.pending_draft_overlap = True
+        self.pending_draft_overlap_req_ids = list(input_batch.req_ids)
+        self.pending_draft_overlap_has_structured_output_reqs = (
+            input_batch.has_structured_output_reqs
+        )
+        self.pending_draft_overlap_idx_mapping = input_batch.idx_mapping.clone()
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         time_before_load = time.perf_counter()
@@ -1202,30 +1322,52 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         if self.speculator is not None:
-            assert self.sampler is not None
-            draft_tokens = self.speculator.propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings_by_layer,
-                hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                self.req_states.last_sampled_tokens,
-                self.req_states.next_prefill_tokens,
-                self.sampler.sampling_states.temperature.gpu,
-                self.sampler.sampling_states.seeds.gpu,
-                num_tokens_across_dp=num_tokens_across_dp,
-                mm_inputs=mm_inputs,
-            )
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
-            self.draft_tokens_handler.set_draft_tokens(input_batch, draft_tokens)
+            if self.enable_async_draft_overlap:
+                self._finalize_pending_draft_overlap(wait=True)
+                assert hidden_states is not None
+                self._launch_async_draft_overlap(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    hidden_states,
+                    aux_hidden_states,
+                    num_sampled,
+                    num_rejected,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    mm_inputs=mm_inputs,
+                )
+            else:
+                assert self.sampler is not None
+                draft_tokens = self.speculator.propose(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    hidden_states,
+                    aux_hidden_states,
+                    num_sampled,
+                    num_rejected,
+                    self.req_states.last_sampled_tokens,
+                    self.req_states.next_prefill_tokens,
+                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.seeds.gpu,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    mm_inputs=mm_inputs,
+                )
+                self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+                self.draft_tokens_handler.set_draft_tokens(
+                    input_batch.req_ids,
+                    input_batch.has_structured_output_reqs,
+                    draft_tokens,
+                )
 
         if self.use_async_scheduling:
             return async_output
         return async_output.get_output()
 
-    def take_draft_token_ids(self) -> DraftTokenIds | None:
+    def take_draft_token_ids(self, wait: bool = True) -> DraftTokenIds | None:
+        if self.draft_tokens_handler.req_ids:
+            return self.draft_tokens_handler.get_draft_tokens()
+        self._finalize_pending_draft_overlap(wait=wait)
         return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()

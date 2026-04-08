@@ -835,8 +835,8 @@ class Worker(WorkerBase):
 
         return None
 
-    def take_draft_token_ids(self) -> DraftTokenIds | None:
-        return self.model_runner.take_draft_token_ids()
+    def take_draft_token_ids(self, wait: bool = True) -> DraftTokenIds | None:
+        return self.model_runner.take_draft_token_ids(wait=wait)
 
     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
         # Check if profiling is enabled

@@ -124,8 +124,10 @@ class UniProcExecutor(Executor):
             single_value=True,
         )
 
-    def take_draft_token_ids(self) -> DraftTokenIds | None:
-        return self.collective_rpc("take_draft_token_ids", single_value=True)
+    def take_draft_token_ids(self, wait: bool = True) -> DraftTokenIds | None:
+        return self.collective_rpc(
+            "take_draft_token_ids", kwargs={"wait": wait}, single_value=True
+        )
 
     def check_health(self) -> None:
         # UniProcExecutor will always be healthy as long as

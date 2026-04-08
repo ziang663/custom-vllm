@@ -124,6 +124,12 @@ class SchedulerInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def should_consume_async_draft_tokens(self) -> bool:
+        """Whether the next engine step should consume the ready async draft
+        tokens and install them into request state."""
+        raise NotImplementedError
+
+    @abstractmethod
     def add_request(self, request: "Request") -> None:
         """Add a new request to the scheduler's internal queue.
 
